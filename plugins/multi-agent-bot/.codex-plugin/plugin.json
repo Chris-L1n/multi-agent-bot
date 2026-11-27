@@ -1,0 +1,17 @@
+{
+  "name": "multi-agent-bot",
+  "version": "0.3.0",
+  "description": "You talk to the lead (this session). A worker from Anthropic or OpenAI edits the project, a reviewer from either company checks it, the lead arbitrates (max 3 rounds). Plan approval, undo, verbatim cross-company history.",
+  "author": {"name": "Multi-Agent Bot"},
+  "skills": "./skills/",
+  "mcpServers": "./codex.mcp.json",
+  "interface": {
+    "displayName": "Multi-Agent Bot",
+    "shortDescription": "Lead, worker, reviewer",
+    "longDescription": "A cross-company team in Codex: you plan with the lead, a worker (Claude or Codex) edits the project, a reviewer (Claude or Codex) checks it, and the lead arbitrates.",
+    "developerName": "Multi-Agent Bot",
+    "category": "Coding",
+    "capabilities": [],
+    "defaultPrompt": ["用团队完成这个任务", "Show the team configuration"]
+  }
+}

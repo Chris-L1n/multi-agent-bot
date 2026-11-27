@@ -1,0 +1,240 @@
+{
+  "release": "0.2.0",
+  "source_sha256": "5945b93a484946168a54804dfc24904bb8c70780668c52cfaf96de8609f997d5",
+  "exe_sha256": "e0aad87ee16e94521030e7048452bea69dff90ce8eb9d25bca52ff803e64fedf",
+  "unit_and_integration": {
+    "tests": 99,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 0,
+    "seconds": 38.764
+  },
+  "synthetic_cli_cases": 8,
+  "official_hosts": [
+    {
+      "host": "codex",
+      "cli_version": "codex-cli 0.171.0-alpha.13.2",
+      "time_utc": "2026-11-26T23:04:27.761915+00:00",
+      "check": "native MCP start/cancel/wait",
+      "passed": true,
+      "elapsed_seconds": 85.33,
+      "cases": [
+        {
+          "case": "cancel",
+          "job_id": "20261126-f382d0",
+          "status": "cancelled",
+          "measurement": "measured",
+          "paths": [
+            "note.txt"
+          ],
+          "native_start": true,
+          "native_cancel_after_write": true,
+          "note": "started",
+          "evidence_sha256": {
+            "changes.diff": "539108b63bad242b66beab77dbdda51f51e3f2dd10e610300ba55360f9422877",
+            "changes.json": "dbf69c394abecf28d7487c94450a71f51f0f65b2a8c002df3c50ef76419704e1",
+            "result.json": "c6ef5d23b70ae0d6bee7ae799f7df8a5bfd0184108f23f0f39993b8f22d7e970"
+          }
+        },
+        {
+          "case": "success",
+          "job_id": "20261126-3da9f6",
+          "status": "awaiting_lead",
+          "measurement": "measured",
+          "paths": [
+            "note.txt"
+          ],
+          "native_start": true,
+          "native_cancel_after_write": false,
+          "note": "green",
+          "evidence_sha256": {
+            "changes.diff": "78974ffb0d0397131045719e2d6690e36ac5d657e2b46469c22176c2017f9ff9",
+            "changes.json": "b38d2e4e57e7e9cbb4f2bf9d2e22afa457a15fcaa177ba4ef3b139890b72a43d",
+            "result.json": "4fb61efd2314da89658e03c8eeb733414c2de0f54d0fc6e17530c62228ac40dd"
+          }
+        },
+        {
+          "case": "failure",
+          "job_id": "20261126-ab1bee",
+          "status": "failed",
+          "measurement": "measured",
+          "paths": [],
+          "native_start": true,
+          "native_cancel_after_write": false,
+          "note": "red",
+          "evidence_sha256": {
+            "changes.diff": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "changes.json": "0e89ff2eb61d9bbca4e2bb6bdb279d7b48a4cbb078cdc8a0d7d83d54b5d3dca6",
+            "result.json": "29c867f9e86b3bcf550cee752bd2f012158e7fcefe40667847e350899bbe6865"
+          }
+        }
+      ]
+    },
+    {
+      "host": "claude",
+      "cli_version": "2.1.317 (Claude Code)",
+      "time_utc": "2026-11-26T23:02:44.216057+00:00",
+      "check": "native MCP start/cancel/wait",
+      "passed": true,
+      "elapsed_seconds": 86.41,
+      "cases": [
+        {
+          "case": "cancel",
+          "job_id": "20261126-f4c71c",
+          "status": "cancelled",
+          "measurement": "measured",
+          "paths": [
+            "note.txt"
+          ],
+          "native_start": true,
+          "native_cancel_after_write": true,
+          "note": "started",
+          "evidence_sha256": {
+            "changes.diff": "539108b63bad242b66beab77dbdda51f51e3f2dd10e610300ba55360f9422877",
+            "changes.json": "dbf69c394abecf28d7487c94450a71f51f0f65b2a8c002df3c50ef76419704e1",
+            "result.json": "0eba4d18e7b6f09b79ce50035d9a4d77dbb3da024f0d8a3131bcd3526264d98d"
+          }
+        },
+        {
+          "case": "success",
+          "job_id": "20261126-aeecb0",
+          "status": "awaiting_lead",
+          "measurement": "measured",
+          "paths": [
+            "note.txt"
+          ],
+          "native_start": true,
+          "native_cancel_after_write": false,
+          "note": "green",
+          "evidence_sha256": {
+            "changes.diff": "78974ffb0d0397131045719e2d6690e36ac5d657e2b46469c22176c2017f9ff9",
+            "changes.json": "b38d2e4e57e7e9cbb4f2bf9d2e22afa457a15fcaa177ba4ef3b139890b72a43d",
+            "result.json": "c4ba46ea10fe3e69e6e81144e060e506407587a93ce28d5134e2f23c02b7120d"
+          }
+        },
+        {
+          "case": "failure",
+          "job_id": "20261126-1ec5cb",
+          "status": "failed",
+          "measurement": "measured",
+          "paths": [],
+          "native_start": true,
+          "native_cancel_after_write": false,
+          "note": "red",
+          "evidence_sha256": {
+            "changes.diff": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "changes.json": "0e89ff2eb61d9bbca4e2bb6bdb279d7b48a4cbb078cdc8a0d7d83d54b5d3dca6",
+            "result.json": "1d02c04245b456215ffd1bdd79502fb43a4ae1b26c14209bab8b76e65f2b250b"
+          }
+        }
+      ]
+    }
+  ],
+  "live_steering": {
+    "job_id": "20261126-4d8869",
+    "status": "awaiting_lead",
+    "round": 1,
+    "note": "blue",
+    "delivery": [
+      "delivered"
+    ],
+    "verdict": "pass",
+    "review_confirmed_blue": true,
+    "error": null,
+    "evidence": [
+      "changes.diff",
+      "changes.json",
+      "result.json",
+      "round-1-reviewer-tests.json",
+      "round-1-worker-tests.json"
+    ],
+    "test_receipts": {
+      "round-1-reviewer-tests.json": {
+        "role": "reviewer",
+        "round": 1,
+        "runs": [
+          {
+            "runner": "unittest",
+            "status": "completed",
+            "exit_code": null,
+            "counts": {
+              "ran": 1
+            },
+            "observed_at": "2026-11-26T23:03:41+00:00"
+          }
+        ],
+        "max_runs": 64
+      },
+      "round-1-worker-tests.json": {
+        "role": "worker",
+        "round": 1,
+        "runs": [
+          {
+            "runner": "unittest",
+            "status": "completed",
+            "exit_code": 0,
+            "counts": {
+              "ran": 1
+            },
+            "observed_at": "2026-11-26T23:03:24+00:00"
+          }
+        ],
+        "max_runs": 64
+      }
+    },
+    "evidence_after_finish": true,
+    "evidence_sha256": {
+      "changes.diff": "6f90987148995a3931aee536f7b925d5eef84e3e23663938904c1435bb8154b1",
+      "changes.json": "501fe10811e264c67a5d52be21db8d630ae7950779b9b4b34bcda790ca92ffac",
+      "result.json": "eb4283e4775ebb47c850746c139fb6c5083be7221006c84f6bdee9969cd99d22",
+      "round-1-reviewer-tests.json": "ace1684d914744ead2e85c87151820c2ebc2b6114adee0033f0c1c8d74927a6d",
+      "round-1-worker-tests.json": "6d1fc17a7816cc7505109997ab04125318e71974df2db3531745880c39756d1e"
+    }
+  },
+  "lead_binding": [
+    {
+      "case": "fresh synthetic lead binding",
+      "host": "codex",
+      "terminal": "awaiting_lead",
+      "matched_actual_host_id": true,
+      "worker_received_marker": true,
+      "handoff": "delivered",
+      "marker_was_in_start_args": false,
+      "cli_exit": 0,
+      "duration": 26.6,
+      "job_id": "20261126-48c6e2",
+      "start_handoff": "bound",
+      "passed": true
+    },
+    {
+      "case": "fresh synthetic lead binding",
+      "host": "claude",
+      "terminal": "awaiting_lead",
+      "matched_actual_host_id": true,
+      "worker_received_marker": true,
+      "handoff": "delivered",
+      "marker_was_in_start_args": false,
+      "cli_exit": 0,
+      "duration": 18.2,
+      "job_id": "20261126-e0c5d5",
+      "start_handoff": "bound",
+      "passed": true
+    }
+  ],
+  "package_checks": {
+    "version": "0.2.0",
+    "source_sha256": "5945b93a484946168a54804dfc24904bb8c70780668c52cfaf96de8609f997d5",
+    "exe_sha256": "e0aad87ee16e94521030e7048452bea69dff90ce8eb9d25bca52ff803e64fedf",
+    "files": 54,
+    "gitless_lf_matches": true,
+    "tampered_readme_rejected": true
+  },
+  "independent_review": {
+    "reviewer": "Anthropic Claude Opus 5.5",
+    "artifact_limits": "Screenshot pixels still delivered when persistence fails; space reserved for terminal reports.",
+    "binding": "An inherited process ID cannot select a conversation; only per-call identity or a current explicit ID is accepted.",
+    "test_receipts": "Common test launchers and simple prefixes supported; pipelines never imply a test passed.",
+    "interruption": "Documentation describes immediate termination and the resumed role checks partial effects.",
+    "first_codex_official_run": "Failed on a native team_wait error. Cause not retained. A full rerun with fresh fixtures passed on the same binary."
+  }
+}

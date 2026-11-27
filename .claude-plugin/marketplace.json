@@ -1,0 +1,13 @@
+{
+  "name": "multi-agent-bot",
+  "owner": {"name": "Multi-Agent Bot"},
+  "description": "Cross-company coding team for Claude Code and Codex: you talk to the lead, a worker edits, a reviewer checks.",
+  "plugins": [
+    {
+      "name": "multi-agent-bot",
+      "source": "./plugins/multi-agent-bot",
+      "description": "Lead / worker / reviewer team across Anthropic and OpenAI models, with plan approval, arbitration, undo and verbatim history.",
+      "category": "development"
+    }
+  ]
+}

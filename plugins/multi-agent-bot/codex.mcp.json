@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "team": {
+      "command": "cmd.exe",
+      "args": [
+        "/d",
+        "/c",
+        "%USERPROFILE%\\.codex\\plugins\\cache\\multi-agent-bot\\multi-agent-bot\\0.3.0\\bin\\multi-agent-bot.exe",
+        "mcp",
+        "--wait-max",
+        "1500"
+      ],
+      "tool_timeout_sec": 1800
+    }
+  }
+}
