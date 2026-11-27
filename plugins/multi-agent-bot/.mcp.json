@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "team": {
+      "command": "${CLAUDE_PLUGIN_ROOT}/bin/multi-agent-bot.exe",
+      "args": [
+        "mcp",
+        "--wait-max",
+        "1500"
+      ],
+      "timeout": 1800000
+    }
+  }
+}

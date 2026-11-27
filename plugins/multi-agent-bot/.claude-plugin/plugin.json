@@ -1,0 +1,11 @@
+{
+  "name": "multi-agent-bot",
+  "displayName": "Multi-Agent Bot",
+  "version": "0.3.0",
+  "description": "You talk to the lead (this session). A worker from Anthropic or OpenAI edits the project, a reviewer from either company checks it, the lead arbitrates (max 3 rounds). Plan approval, undo, verbatim cross-company history.",
+  "author": {"name": "Multi-Agent Bot"},
+  "license": "MIT",
+  "homepage": "https://github.com/Chris-L1n/multi-agent-bot",
+  "repository": "https://github.com/Chris-L1n/multi-agent-bot",
+  "keywords": ["multi-agent", "codex", "review", "team"]
+}
