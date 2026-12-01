@@ -12,6 +12,9 @@ import subprocess
 import tempfile
 import time
 
+from .git_env import checkout_env
+from .limits import QuotaExhausted
+
 
 def _object(properties):
     return {"type": "object", "properties": properties, "required": list(properties),
@@ -52,9 +55,13 @@ def _publish(kind, text):
 
 
 def _visible_event(event):
-    if _observer.get() is None or not isinstance(event, dict):
+    if not isinstance(event, dict):
         return
     kind = event.get("type")
+    if kind in ("error", "turn.failed"):
+        _check_quota(event)
+    if _observer.get() is None:
+        return
     if kind == 'thread.started' and isinstance(event.get('thread_id'), str):
         _publish('session', {'id': event['thread_id']})
     if kind == 'turn.started':
@@ -127,6 +134,8 @@ def _parse_output(output, exit_code, *, publish=True):
         if publish:
             _visible_event(event)
         if kind in ("error", "turn.failed"):
+            if not publish:
+                _check_quota(event)
             error = event.get("error") or event.get("message") or "未知错误"
             if isinstance(error, dict):
                 error = error.get("message", "运行失败")
@@ -160,6 +169,26 @@ def validate_proposal(payload):
     if not isinstance(payload.get("changes"), list) or not isinstance(payload.get("summary"), str):
         raise ValueError("Codex 返回的修改提案格式无效。")
     return payload
+
+
+def _check_quota(event):
+    # Only called for top-level protocol errors. Never inspect assistant or tool output.
+    error = event.get("error")
+    details = error if isinstance(error, dict) else event
+    code = details.get("codexErrorInfo") or details.get("code")
+    if isinstance(code, str) and code in (
+            "usageLimitExceeded", "usage_limit_reached", "insufficient_quota",
+            "workspace_owner_credits_depleted", "workspace_member_credits_depleted",
+            "workspace_owner_usage_limit_reached", "workspace_member_usage_limit_reached"):
+        raise QuotaExhausted("codex")
+    message = error if isinstance(error, str) else details.get("message")
+    if isinstance(message, str):
+        # codex exec --json also ships versions whose terminal error contains only the CLI message.
+        message = message.strip().replace("’", "'")
+        if message.startswith(("You've hit your usage limit.", "You've hit your usage limit for ",
+                               "Your workspace is out of credits.", "You hit your spend cap set in your workspace.",
+                               "You hit your spend cap set by the owner of your workspace.")):
+            raise QuotaExhausted("codex")
 
 
 def parse_stream(output, exit_code):
@@ -217,7 +246,7 @@ def agent(request, stop):
 
 
 def run_schema(project, model, effort, prompt, output_schema, stop, binary=None, *, snapshot_only=False,
-               sandbox="read-only", time_limit=600, session=None, images=(), full=False, mcp=None):
+               sandbox="read-only", time_limit=600, session=None, images=(), full=False, mcp=None, isolated_repo=False):
     """session=None runs an ephemeral call; {"resume": False} saves a new session; {"id", "resume": True}
     continues that saved session. `codex exec resume` has no --sandbox/--cd, so those go via -c and cwd.
     full=True runs Codex with the user's own config.toml (their MCP servers, plugins, skills, rules and trusted
@@ -284,7 +313,8 @@ def run_schema(project, model, effort, prompt, output_schema, stop, binary=None,
         args.extend(runtime.options())
         args.append("-")
         with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                              cwd=cwd if snapshot_only or resuming else None, creationflags=NO_WINDOW) as proc:
+                              cwd=cwd if snapshot_only or resuming or isolated_repo else None,
+                              env=checkout_env() if isolated_repo else None, creationflags=NO_WINDOW) as proc:
             def send_prompt():
                 with proc.stdin as stream:
                     stream.write(prompt.encode("utf-8"))
@@ -309,6 +339,8 @@ def run_schema(project, model, effort, prompt, output_schema, stop, binary=None,
                     while proc.poll() is None:
                         if stop.wait(.2) or time.monotonic() >= deadline:
                             raise RuntimeError(f"Codex 已取消或超过 {time_limit // 60} 分钟。")
+                        if received.done():
+                            received.result()
                 finally:
                     stop_tree(proc)
                 stdout = received.result()

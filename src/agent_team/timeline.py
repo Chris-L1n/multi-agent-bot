@@ -6,13 +6,14 @@ The material the team sends a role each round (task, history, diff) is not repea
 the reviewer's findings appear once, as the team recorded them.
 """
 import json
+import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from workbench import memory
 from workbench import project_context as pc
 
-from . import history, jobs, store
+from . import history, jobs, review_workspace, store
 
 ROLE = {"worker": "执行", "reviewer": "评审"}
 COMPANY = {"claude": "Claude", "codex": "Codex"}
@@ -33,16 +34,32 @@ def _row(time, speaker, text, **extra):
     return row
 
 
-def session_file(provider, session_id):
-    """Where the client saved a team role's session (Claude: <id>.jsonl; Codex: rollout-…-<id>.jsonl)."""
-    if not isinstance(session_id, str) or not session_id.strip() or "/" in session_id or "\\" in session_id:
+def session_file(provider, session_id, cwd):
+    """Accept one safe client file whose native session ID and starting cwd both match."""
+    if (provider not in COMPANY or not isinstance(session_id, str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", session_id)):
         return None
     claude, codex = pc._history_bases()
-    if provider == "claude":
-        found = sorted(claude.glob(f"*/{session_id}.jsonl"))
-    else:
-        found = [p for folder in ("sessions", "archived_sessions") for p in sorted((codex / folder).rglob(f"*{session_id}.jsonl"))]
-    return found[0] if found else None
+    paths = (pc._claude_paths(claude, cwd, session_id) if provider == "claude"
+             else pc._codex_paths(codex, cwd, session_id))
+    found = set()
+    for path in paths:
+        for row in pc._rows(path, 0, pc._HEAD):
+            if provider == "claude":
+                if row.get("isSidechain") or not row.get("sessionId") or not row.get("cwd"):
+                    continue
+                native, origin = row["sessionId"], row["cwd"]
+            else:
+                if row.get("type") != "session_meta":
+                    continue
+                meta = row.get("payload")
+                if not isinstance(meta, dict) or not pc._codex_primary(meta):
+                    break
+                native, origin = meta.get("id"), meta.get("cwd")
+            if native == session_id and pc._key(origin) == pc._key(cwd):
+                found.add(path)
+            break
+    return found.pop() if len(found) == 1 else None
 
 
 def _is_report(text):
@@ -54,22 +71,53 @@ def _is_report(text):
 
 
 def _role_rows(project, state, role):
-    saved = state["sessions"].get(role) or {}
-    path = session_file(saved.get("provider"), saved.get("id"))
-    if not path:
-        return []
-    member = state["team"][role]
-    parse = history._codex_messages if saved["provider"] == "codex" else history._claude_messages
-    try:
-        messages = parse(project, path, pc._key(project), merge=False)
-    except OSError:
-        return []
+    records = state.get("role_sessions", {}).get(role)
+    legacy = records is None
+    if legacy:
+        saved = state.get("sessions", {}).get(role)
+        if not saved:
+            return []
+        records = [{**saved, "model": state["team"][role]["model"], "cwd": str(project), "round": 1}]
+    allowed = {pc._key(project)}
+    if role == "reviewer":
+        allowed.add(pc._key(jobs.job_dir(project, state["id"]) / "review-workspace"))
+        if not legacy:
+            allowed.add(pc._key(review_workspace.checkout_path(project, state["id"])))
+    sessions = {}
+    for record in records:
+        cwd = pc._key(record.get("cwd"))
+        if cwd in allowed and cwd:
+            key = (record.get("provider"), record.get("id"), cwd)
+            sessions.setdefault(key, {})[record["round"]] = record
+    starts = {r["round"]: _when(r.get("started")) for r in state["rounds"]}
+    out = []
+    for (provider, identity, cwd), rounds in sessions.items():
+        try:
+            path = session_file(provider, identity, Path(cwd))
+            if path:
+                parse = history._codex_messages if provider == "codex" else history._claude_messages
+                messages = parse(project, path, cwd, merge=False)
+                out.extend(_session_rows(messages, role, rounds, starts, legacy))
+        except OSError:
+            continue  # The host may have archived or removed a session since the job ran.
+    return out
+
+
+def _session_rows(messages, role, rounds, starts, legacy):
     rows, rnd, skip = [], 0, False
+    current = rounds[min(rounds)]
     for message in messages:
-        common = dict(role=role, provider=saved["provider"], model=member["model"])
+        moment = _when(message.get("time"))
+        if not legacy and moment:
+            for n in sorted(rounds):
+                if starts.get(n) and starts[n] <= moment:
+                    current = rounds[n]
         if message["speaker"] == "user":
-            rnd += 1  # Each round starts with the material the team sent; it is not repeated here.
+            if legacy:
+                rnd += 1  # Older jobs only stored a single session pointer.
             continue
+        common = dict(role=role, provider=current["provider"], model=current["model"],
+                      round=(rnd or 1) if legacy else current["round"])
         if message["speaker"] == "tool":
             text = message["text"]
             if text.startswith("StructuredOutput"):
@@ -79,9 +127,9 @@ def _role_rows(project, state, role):
                 skip = False
                 continue
             skip = False
-            rows.append(_row(message.get("time"), role, text, kind="tools", round=rnd or 1, **common))
+            rows.append(_row(message.get("time"), role, text, kind="tools", **common))
         elif not _is_report(message["text"]):
-            rows.append(_row(message.get("time"), role, message["text"], kind="message", round=rnd or 1, **common))
+            rows.append(_row(message.get("time"), role, message["text"], kind="message", **common))
     return rows
 
 
@@ -131,6 +179,13 @@ def _team_rows(project, state):
         n = rnd["round"]
         line = f"第 {n} 轮开始" + (f"，主持的修改要求：{rnd['instructions']}" if rnd.get("instructions") else "")
         rows.append(_row(rnd.get("started"), "team", line, kind="event", round=n))
+        for handoff in rnd.get("quota_handoffs", []):
+            previous, alternate = handoff["from"], handoff["to"]
+            role = handoff["role"]
+            text = (f"{ROLE[role]}额度耗尽，{previous['provider']} {previous['model']} → "
+                    f"{alternate['provider']} {alternate['model']}。{handoff.get('reason', '')}")
+            rows.append(_row(handoff["time"], "team", text, kind="quota_handoff", role=role,
+                             provider=alternate["provider"], model=alternate["model"], round=n))
         if rnd.get("worker"):
             w = rnd["worker"]
             body = f"{w.get('summary', '')}\n\n验证：{w.get('verification', '')}"
@@ -187,7 +242,7 @@ def build(project, state):
     for _, _, row in keyed:  # Tool lines read best as one block until someone else speaks.
         last = merged[-1] if merged else None
         if (last and row.get("kind") == "tools" and last.get("kind") == "tools"
-                and last["speaker"] == row["speaker"] and last.get("round") == row.get("round")):
+                and all(last.get(k) == row.get(k) for k in ("speaker", "round", "provider", "model"))):
             last["text"] += "\n" + row["text"]
             continue
         merged.append(dict(row))
@@ -230,6 +285,8 @@ def write(project, state):
     key = "team-" + state["id"]
     meta = {"source": "agent-team", "job": state["id"], "lead": state.get("lead"), "sessions": state.get("sessions"),
             "policy": "verbatim text and images; tool calls condensed; thinking dropped; team inputs not repeated"}
+    if state.get("role_sessions"):
+        meta["role_sessions"] = state["role_sessions"]
     memory.write_transcript(project, key, meta, rows)
     md = Path(memory.transcript_path(key)).with_suffix(".md")
     (Path(project) / md).write_text(markdown(state, rows), encoding="utf-8")

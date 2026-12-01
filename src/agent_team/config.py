@@ -38,6 +38,24 @@ def validate_member(item):
     return {"provider": item["provider"], "model": model.strip(), "effort": effort}
 
 
+def quota_alternate(team, role, fallback=True, *, current=None):
+    """Select the other provider for this job only; never mutate the configured members."""
+    if role not in MEMBERS:
+        raise ValueError("invalid team role")
+    if fallback is False:
+        return None
+    provider = (current or team[role])["provider"]
+    if fallback is True:
+        partner = "worker" if role == "reviewer" else "reviewer"
+        choices = (team[partner], team[role], *DEFAULT.values())
+        other = next(member for member in choices if member["provider"] != provider)
+    else:
+        other = validate_member(fallback)
+        if other["provider"] == provider:
+            raise ValueError("quota fallback must use the other provider")
+    return dict(other)
+
+
 def _layers(project):
     yield "global", global_path()
     if project:

@@ -59,7 +59,8 @@ def _round_report(state):
         return None
     rnd = state["rounds"][-1]
     return {"round": rnd["round"], "rounds_left": max(0, jobs.MAX_ROUNDS - rnd["round"]),
-            "worker": rnd.get("worker"), "changed_files": rnd.get("changes"), "review": rnd.get("review")}
+            "worker": rnd.get("worker"), "changed_files": rnd.get("changes"), "review": rnd.get("review"),
+            "quota_handoffs": rnd.get("quota_handoffs", []), "review_snapshot": rnd.get("review_snapshot")}
 
 
 NEXT_STEP = ("You are the lead. Judge the review yourself: for findings you accept, call team_revise with "
@@ -140,6 +141,11 @@ def team_start(args):
         raise ValueError("mode must be 'work' or 'review'.")
     if not isinstance(args.get("task"), str) or not args["task"].strip():
         raise ValueError("task is required: the approved plan, written for the worker.")
+    if not isinstance(args.get("quota_fallback", True), bool):
+        raise ValueError("quota_fallback must be true or false")
+    inputs = args.get("review_inputs", [])
+    if not isinstance(inputs, list) or not all(isinstance(p, str) and p for p in inputs):
+        raise ValueError("review_inputs must be a list of project-relative paths")
     jobs.assert_idle(project)
     team, _ = config.load(project)
     if isinstance(args.get("team"), dict):
@@ -150,6 +156,7 @@ def team_start(args):
             "paths": args.get("paths") or [], "images": args.get("images") or [],
             "review": args.get("review", True) is not False, "time_limit_minutes": args.get("time_limit_minutes") or 60,
             "mode": mode, "rubric": _rubric(project, args.get("rubric")),
+            "quota_fallback": args.get("quota_fallback", True), "review_inputs": inputs,
             "updates": "end" if args.get("updates") == "end" else "milestones"}
     lead, handoff = history.bind(project, args.get('lead'))
     state = jobs.create(project, task, team)
@@ -182,7 +189,7 @@ def _progress_line(state, last):
         head = "排队中" if zh else "queued"
     else:
         role = "reviewer" if state["status"] == "reviewing" else "worker"
-        member = state["team"][role]
+        member = state.get("active_members", {}).get(role, state["team"][role])
         started = _when((state["rounds"][-1] if state["rounds"] else {}).get("started"))
         minutes = int((datetime.now(timezone.utc) - started).total_seconds() // 60) if started else 0
         number = state["round"] or 1
@@ -216,7 +223,10 @@ def team_wait(args):
         for offset, event in enumerate(events):
             index = position + offset + 1
             kind, text = event.get("kind"), str(event.get("text", ""))
-            if kind in ("milestone", "decision"):
+            if kind == "provider_switch" and index > seen:
+                phase = {"kind": kind, "role": event.get("who"), "text": text, "time": event.get("time")}
+                last_activity = text
+            elif kind in ("milestone", "decision"):
                 last_activity = ("【需要决定】" if kind == "decision" else "【阶段】") + text
                 if index > seen:
                     pending.append({"kind": kind, "role": event.get("who"), "text": text, "time": event.get("time")})
@@ -326,12 +336,15 @@ def team_steer(args):
     text = args.get('instructions')
     if not isinstance(text, str) or not text.strip() or len(text) > 8000:
         raise ValueError('instructions must contain 1-8000 characters')
+    delivery = args.get('delivery', 'immediate')
+    if delivery not in ('immediate', 'after_call'):
+        raise ValueError('delivery must be immediate or after_call')
     items = jobs.instructions(project, state['id'])
     if len(items) >= 100:
         raise ValueError('instruction limit (100 per job) reached')
     role = 'reviewer' if state['status'] == 'reviewing' or state['task'].get('mode') == 'review' else 'worker'
     target_round = state['round'] + 1 if role == 'worker' and state['status'] == 'queued' else state['round'] or 1
-    item = {'id': jobs.new_id(), 'text': text.strip(), 'status': 'queued', 'role': role,
+    item = {'id': jobs.new_id(), 'text': text.strip(), 'delivery': delivery, 'status': 'queued', 'role': role,
             'round': target_round, 'created': store.now()}
     items.append(item)
     store.write_json(jobs.job_dir(project, state['id']) / 'instructions.json', items)
@@ -459,6 +472,9 @@ TOOLS = [
      "(e.g. changes you made yourself). Returns at once with a job_id; then call team_wait. The worker receives "
      "your conversation only when an exact project session is bound; otherwise handoff explains why unavailable.",
      _schema({"task": {"type": "string", "description": "The approved plan: goal, steps, constraints."},
+              "review_inputs": {"type": "array", "items": {"type": "string"},
+                                "description": "Additional ignored dependencies, fixtures or builds to copy privately into the review checkout. Project-relative paths."},
+              "quota_fallback": {"type": "boolean", "description": "On confirmed quota exhaustion, continue with the other provider once per role per round (default true)."},
               'lead': {'type': 'object', 'properties': {'provider': {'type': 'string', 'enum': ['codex', 'claude']},
                        'id': {'type': 'string'}}, 'required': ['provider', 'id'],
                        'description': 'Exact current host session ID. Never guess or select the newest conversation.'},
@@ -486,9 +502,13 @@ TOOLS = [
      _schema({"job_id": _JOB, "instructions": {"type": "string"},
               "images": {"type": "array", "items": {"type": "string"}}}, ["job_id", "instructions"])),
     ("team_cancel", team_cancel, "Stop a running job.", _schema({"job_id": _JOB}, ["job_id"])),
-    ('team_steer', team_steer, 'Append an instruction to the active role in this round. Controlled interrupt and '
-     'resume of its exact session; no revise round consumed. queued is not delivered; inspect team_wait.',
-     _schema({'job_id': _JOB, 'instructions': {'type': 'string', 'maxLength': 8000}}, ['job_id', 'instructions'])),
+    ('team_steer', team_steer, 'Queue instructions for the active role in this round. Immediate corrections '
+     'interrupt its CLI and running commands. after_call leaves the process running. The role can finish '
+     'its call voluntarily after a costly batch to receive new instructions. Otherwise delivery waits for '
+     'normal completion. Continuation uses the exact session; inspect team_wait for delivery.',
+     _schema({'job_id': _JOB, 'instructions': {'type': 'string', 'maxLength': 8000},
+              'delivery': {'type': 'string', 'enum': ['immediate', 'after_call'], 'default': 'immediate'}},
+             ['job_id', 'instructions'])),
     ('team_evidence', team_evidence, 'List persistent clickable job evidence: measured changes, reports, diffs and '
      'browser screenshots. Files survive browser close and finish.', _schema({'job_id': _JOB}, ['job_id'])),
     ("team_diff", team_diff, "Show the unified diff of everything the job changed (optionally one path).",

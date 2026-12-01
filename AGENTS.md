@@ -14,7 +14,7 @@ A plugin for **Claude Code** and **Codex** that turns the user's normal chat int
   network and the user's own MCP tools without stopping to ask.
 - **Reviewer** = a background Claude Code or Codex session that drafts a rubric (or uses the user's), verifies
   every item with evidence, may run commands and tests web pages in a real headless browser (Edge/Chrome).
-  Any file change it makes is reverted.
+  Each attempt uses a disposable private copy of the same candidate.
 
 Worker and reviewer can each be from Anthropic (Claude) or OpenAI (Codex), any model the user's account has.
 The plugin calls the user's own installed and logged-in `claude` / `codex` clients. It never reads, stores or
@@ -29,7 +29,8 @@ plugins/multi-agent-bot/                 the plugin itself
   .claude-plugin/plugin.json, .mcp.json        Claude Code manifest and MCP server
   .codex-plugin/plugin.json, codex.mcp.json    Codex manifest and MCP server
   skills/team, skills/team-config, skills/team-history
-  bin/multi-agent-bot.exe                prebuilt Windows x64 program (MCP server, job runner, browser driver)
+  bin/multi-agent-bot.exe + bin/_internal/   prebuilt Windows x64 program (MCP server, job runner, browser driver);
+                                         the exe needs its _internal/ folder next to it
   LICENSE, THIRD_PARTY_NOTICES.md, third_party/   licenses that travel with installed copies
 src/agent_team/, src/workbench/     Python source of bin/multi-agent-bot.exe
 tests/                              pytest suite
@@ -128,6 +129,9 @@ without approval.
     relay costs one lead request. `updates: "end"` on `team_start` turns relays off.
   Then the lead reports: changed files, real test results, the rubric item by item, its ruling on each
   finding. Up to 3 rounds per job.
+- If the task needs full acceptance, assign one owner to run it after integration. Run focused checks
+  during edits. The reviewer matches original evidence to the inputs, scope and environment, directly
+  verifies high-risk or uncertain items and follows any explicit request for a separate full run.
 - The user then accepts (`team_finish`) or undoes (`team_undo` restores all text files the job changed).
 - Give a rubric (评分表) in the chat or as a file in the project to have the work judged by it; otherwise
   the reviewer drafts one from the goal.
@@ -156,6 +160,11 @@ Precedence: per-job override (`team_start` → `team`) > project file > global f
 - Prefer letting the lead do it (`team_configure`); `team_models` lists OpenAI models from the user's real
   Codex catalog and a documented list for Claude; `team_verify_model` makes one tiny paid call.
 - The lead's own model is whatever the user picked in their client; it is not configured here.
+- The default `team_start.quota_fallback` is true. An explicit hard quota exhaustion can switch the
+  affected role to the other provider once per round, within the remaining time. Prefer that provider's
+  configured team member if present, otherwise use its built-in default. The handoff starts a fresh
+  provider session and carries the task and available evidence. It uses the other client's account and
+  quota. Set `quota_fallback: false` for a provider-specific task. Report the actual model and handoff.
 
 ## 7. What the worker and reviewer may do
 
@@ -169,6 +178,13 @@ Precedence: per-job override (`team_start` → `team`) > project file > global f
 The worker never sees the team's own tools: the plugin's server hides them when it runs below a team job, so
 teams cannot nest. Undo covers text files in the project only, not effects outside it (installed packages,
 messages sent, pushes); the lead must list such effects in the plan.
+
+The reviewer runs project commands from a private copy. For Git projects this includes tracked working-tree
+contents and non-ignored new files. Pass required ignored assets, build outputs or dependencies as
+project-relative `team_start.review_inputs`. Keep that list specific: selected directories are copied
+recursively. The snapshot records a content SHA-256 and identifies omitted links or special files. A
+replacement reviewer receives a fresh copy of the same inputs. Include missing dependencies or evidence in
+the coverage report if they prevented a check.
 
 ## 8. Files it creates
 
@@ -257,9 +273,13 @@ Optional cleanup: `%USERPROFILE%\.agent-team\` and `<project>\.workbench\` in pr
   inspect the binding result for this tool call. The Claude skill supplies the current chat ID. A cached
   process environment is insufficient to identify a Claude chat after it changes. Missing/ambiguous identity means no handoff, with a
   reason. Never substitute the newest chat. Binding stays fixed through revisions.
-- When the user corrects active work, call `team_steer`. It queues an instruction for the active role,
-  ends the current CLI process tree once its session ID is known and resumes that exact session in the same round. A command or file write may have stopped partway; examine its effects before resuming. No revise round
-  is consumed. queued is not delivered; delivery does not prove adoption. Check final files/tests.
+- When the user corrects active work, call `team_steer`. Its default `delivery: "immediate"` interrupts
+  the current CLI once the session is known. Check partial writes and command effects before retrying.
+  Use `delivery: "after_call"` to let work in progress finish. After a costly batch completes and its
+  evidence is saved, the role can check the queued-instruction metadata and voluntarily finish its CLI
+  invocation before starting another batch. Delivery waits for a subsequent check or natural completion
+  if that opportunity is missed. Pending instructions are delivered together on continuation in the same
+  round. Check the delivery receipt and verify the final result against the instruction.
 - start/revise share an OS-held project transaction lock. Success, failure and cancellation (including
   early failures) return changes and evidence through normal wait. Report partial/unknown honestly;
   legacy jobs may have no baseline.

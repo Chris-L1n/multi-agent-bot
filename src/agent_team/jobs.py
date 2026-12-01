@@ -60,8 +60,14 @@ def queued(project, job_id, role):
 
 def queued_any(project, job_id):
     """Instructions not yet delivered, shortened: what a waiting lead needs while the job runs."""
-    return [{"id": i["id"], "role": i["role"], "text": i["text"][:200]} for i in instructions(project, job_id)
-            if i["status"] == "queued"]
+    pending = []
+    for item in instructions(project, job_id):
+        if item["status"] == "queued":
+            brief = {"id": item["id"], "role": item["role"], "text": item["text"][:200]}
+            if "delivery" in item:
+                brief["delivery"] = item["delivery"]
+            pending.append(brief)
+    return pending
 
 
 def acknowledge(project, job_id, ids, session_id):

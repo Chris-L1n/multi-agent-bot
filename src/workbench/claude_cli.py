@@ -12,6 +12,8 @@ import time
 import uuid
 
 from . import claude_install, codex, codex_review, guidance, publication_evidence
+from .git_env import checkout_env
+from .limits import QuotaExhausted
 
 
 _observer = ContextVar("claude_cli_visible_messages", default=None)
@@ -19,6 +21,8 @@ _IDENTIFIER = re.compile(r"[a-zA-Z0-9._:/\[\]-]{1,128}")
 _EFFORTS = {"low", "medium", "high", "xhigh", "max"}
 _RATE_WINDOWS = {"five_hour": "5 小时", "seven_day": "7 天", "seven_day_opus": "Opus 7 天",
                  "seven_day_sonnet": "Sonnet 7 天"}
+_CLI_HARD_LIMIT = re.compile(
+    r"you['’]ve hit your (5-hour|weekly|7-day) limit(?:\s*·\s*resets ([^\r\n]{1,100}))?[.!]?", re.I)
 _USAGE_FIELDS = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
 
 _WRITER = (
@@ -86,7 +90,7 @@ def _timestamp():
 
 def _rate_sample(event, account_key):
     info = event.get("rate_limit_info")
-    if not account_key or not isinstance(info, dict):
+    if not isinstance(info, dict):
         return None
     window = _RATE_WINDOWS.get(info.get("rateLimitType"))
     used = info.get("utilization")
@@ -112,6 +116,13 @@ def _valid_model(value):
     return isinstance(value, str) and value != "synthetic" and bool(_IDENTIFIER.fullmatch(value))
 
 
+def _check_limit_notice(text, *, require_reset=False):
+    match = _CLI_HARD_LIMIT.fullmatch(text.strip()) if isinstance(text, str) else None
+    if match and (match[2] or not require_reset):
+        window = "five_hour" if match[1].lower() == "5-hour" else "seven_day"
+        raise QuotaExhausted("claude", window, match[2])
+
+
 class _Reply:
     def __init__(self, account_key):
         self.account_key = account_key
@@ -129,6 +140,11 @@ class _Reply:
             _publish('activity', {'event': 'result'})
         if kind == "assistant" and not event.get("parent_tool_use_id"):
             message = event.get("message") or {}
+            # Older CLIs can emit a provider-generated synthetic error before the result event.
+            if event.get("error") in (None, "rate_limit") and message.get("model") in ("<synthetic>", "synthetic"):
+                for block in message.get("content") or []:
+                    if isinstance(block, dict) and block.get("type") == "text":
+                        _check_limit_notice(block.get("text"), require_reset=event.get("error") is None)
             if _valid_model(message.get("model")):
                 self.model = message["model"]
                 effort = event.get("perTurnEffort") or event.get("effort")
@@ -157,12 +173,18 @@ class _Reply:
                 _publish("tool_result", {"type": "command_execution", "command": command,
                                          "aggregated_output": content[-8192:] if isinstance(content, str) else "",
                                          "status": "failed" if block.get("is_error") else "completed"})
-        elif kind == "rate_limit_event":
+        elif kind == "rate_limit_event" and not event.get("parent_tool_use_id"):
             sample = _rate_sample(event, self.account_key)
             if sample:
-                self.quota = sample
-                _publish("quota", sample)
+                if self.account_key:
+                    self.quota = sample
+                    _publish("quota", sample)
+                info = event["rate_limit_info"]
+                if info.get("status") == "rejected" and not info.get("isUsingOverage"):
+                    raise QuotaExhausted("claude", info["rateLimitType"], sample["windows"][0]["resets_at"])
         elif kind == "result":
+            if event.get("is_error") is True and event.get("api_error_status") == 429:
+                _check_limit_notice(event.get("result"))
             self.result = event
 
     def finish(self, exit_code):
@@ -218,7 +240,7 @@ def time_limit(request):
 
 
 def _execute(request, stop, system, material, schema, *, project_bound=False, tools=(), allowed=(),
-             permission="dontAsk", full=False, exclude_plugin=None, mcp=None):
+             permission="dontAsk", full=False, exclude_plugin=None, mcp=None, isolated_repo=False):
     """full=True runs Claude Code as the user normally has it (their settings, CLAUDE.md, MCP servers, skills,
     plugins and hooks, default system prompt with `system` appended) in auto permission mode. exclude_plugin
     ("name@marketplace", "mcp__server") keeps one plugin and its MCP tools out of that session.
@@ -285,8 +307,10 @@ def _execute(request, stop, system, material, schema, *, project_bound=False, to
         if stop.is_set():
             raise RuntimeError("Claude Code 任务已取消。")
         reply = _Reply(account.get("account_key"))
+        env = claude_install.subscription_env()
         with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                              env=claude_install.subscription_env(), cwd=folder, creationflags=codex.NO_WINDOW) as proc:
+                              env=checkout_env(env) if isolated_repo else env, cwd=folder,
+                              creationflags=codex.NO_WINDOW) as proc:
             def send():
                 with proc.stdin as stream:
                     stream.write(prompt.encode("utf-8"))

@@ -4,13 +4,16 @@ import json
 import os
 import subprocess
 import threading
+import time
 import traceback
 import uuid
+from contextlib import nullcontext
 from pathlib import Path
 
 from workbench import claude_cli, codex, project_changes, workspace
+from workbench.limits import QuotaExhausted
 
-from . import evidence, history, jobs, store
+from . import config, evidence, history, jobs, review_workspace, store
 
 STRING = {"type": "string"}
 
@@ -22,6 +25,10 @@ def _object(props):
 WORK_SCHEMA = _object({
     "summary": STRING,
     "verification": STRING,
+    "verification_runs": {"type": "array", "items": _object({
+        "inputs": STRING, "scope": STRING, "environment": STRING,
+        "check": STRING, "result": STRING, "evidence": STRING,
+    })},
     "open_issues": {"type": "array", "items": STRING},
     "rebuttals": {"type": "array", "items": _object({"finding": {"type": "integer"}, "reason": STRING})},
 })
@@ -31,6 +38,7 @@ REVIEW_SCHEMA = _object({
         "criterion": STRING,
         "source": {"type": "string", "enum": ["user", "task", "reviewer"]},
         "check": STRING,
+        "verification_source": {"type": "string", "enum": ["independent", "artifact", "both", "none"]},
         "result": {"type": "string", "enum": ["met", "partly", "not_met", "not_checked"]},
         "evidence": STRING})},
     "out_of_scope": {"type": "array", "items": STRING},
@@ -59,8 +67,20 @@ WORKER_SYSTEM = (
     "the result. Keep existing work; change only what the task needs; never touch files outside the project; "
     "do not delete unrelated files. In a revision round, fix the review findings the lead accepted (listed in "
     "`instructions`); if you think a finding is wrong, explain why in `rebuttals` with checkable evidence. "
+    "Use the approved verification plan. While inputs are changing, run focused checks: for bug fixes, "
+    "reproduce the failure and test the fix; for UI changes, inspect the affected states at the agreed widths. "
+    "When full acceptance is needed, its assigned owner runs it once on the integrated candidate. If that "
+    "check is already running on matching inputs, wait for its result. Preserve "
+    "failures and the user's explicit requirements for repeated or independent runs. If relevant inputs change "
+    "during or after a run, identify the superseded results and validate the affected scope on the new candidate. "
+    "A required final full run must cover the candidate actually delivered. "
     "Never claim to have run something you did not run. Report: `summary` = what you changed; "
-    "`verification` = what you ran and the actual results (or 'not run'); `open_issues` = anything unfinished "
+    "`verification` = what you ran and its actual results (or 'not run'). In `verification_runs`, give one "
+    "entry per significant reusable check, or [] when none exists. Identify the actual inputs checked (commit "
+    "plus relevant uncommitted or untracked changes, or digests of the inputs/artifact), scope, relevant "
+    "environment and options, command or inspection performed, actual result, and where to open the original "
+    "evidence. Give paths relative to a stated root; exclude secrets. Mark unknown details explicitly. "
+    "`open_issues` = anything unfinished "
     "or needing the user's decision. If a `user_rubric` is given, it is how the result will be judged: meet "
     "every item. You are already part of a team job: never start, revise, undo or "
     "configure another multi-agent-bot job, and do not use the multi-agent-bot skills. " + MILESTONES + LANGUAGE)
@@ -77,20 +97,20 @@ REVIEWER_SYSTEM = (
     "quality here (usually 5-12), each one checkable. Put what you deliberately do not judge in "
     "`out_of_scope` (taste, features nobody asked for, gold-plating). In a later round keep your rubric, "
     "re-check it and add items only for new changes.\n"
-    "2. VERIFY every item yourself and prefer running over reading. Run the project's tests, but do not stop "
-    "there: tests written by the worker prove only what the worker thought of. Write and run your own quick "
-    "checks for the risky items - one-off commands such as `node -e` or `python -c`, or scripts in a temporary "
-    "folder outside the project - and call functions with edge and invalid inputs. Anything with a user "
-    "interface (a web page or web app) you test in the real browser with the browser_* tools: open it "
-    "(browser_open with the project file, e.g. index.html, or the http:// URL of a server you started), use it "
-    "as the user would - click every control, type, press keys, try wrong input - then read what the page "
-    "shows (browser_text, browser_eval for classes and state), look at it (browser_screenshot; also a phone "
-    "size with browser_viewport when layout matters) and check browser_console for errors. Reading the code "
-    "is not enough for UI items when the browser is available. If the browser_* tools are missing, exercise "
-    "the logic the controls trigger another way and say so. For each item record `check` (what you did) "
-    "and `evidence` (the command and its real output, or a file:line quote). Use `not_checked` honestly, with "
-    "the reason, when you could not verify something. Never modify project files: anything you change is "
-    "reverted after the review.\n"
+    "2. VERIFY each item against the actual deliverable. Open original evidence before relying on a prior "
+    "run. Match its inputs (including relevant uncommitted or untracked changes), scope, environment, options "
+    "and result against the candidate under review. A report summary or commit alone does not establish this. "
+    "Reuse matching, trustworthy evidence. Independently exercise high-risk behavior and recheck items where "
+    "evidence is missing, stale, contradictory, or insufficient. Run the full acceptance yourself if the "
+    "user requires an independent run, the plan assigns it to you, or smaller checks cannot establish a "
+    "required result. For UI behavior use the real browser on the affected flows and requested widths, "
+    "inspect screenshots, and try the relevant input and error states. If a tool or dependency is unavailable, "
+    "record the limitation and use another check if it can verify the item. Work from the supplied review "
+    "workspace and its supplied content digest; use copy-relative paths to inspect the deliverable and "
+    "the reported evidence root for separate logs. Keep the project read-only. For each rubric item "
+    "record what you did in `check` and cite the file, original run or observed output in `evidence`. Set "
+    "`verification_source` to independent for your own checks, artifact for inspected prior evidence, both "
+    "for a combination, or none when unverified. Use `not_checked` when the evidence cannot establish a result.\n"
     "3. VERDICT from the rubric: pass = every item met; concerns = usable but some item partly or not met; "
     "fail = a core requirement not met. Every item that needs work becomes a finding with severity (blocker = "
     "task not done or wrong result; major = a requirement or criterion not met, or a real bug; minor = small "
@@ -126,21 +146,41 @@ def _watch_cancel(project, job_id, stop):
             stop.set()
 
 
-def _observer(project, job_id, who):
-    tests = []
+def _observer(project, job_id, who, provider=None):
+    from workbench.project_context import _safe_file
+    receipts_full = False
 
     def publish(kind, data):
+        nonlocal receipts_full
         text = None
         if kind == "tool_result" and isinstance(data, dict):
+            if receipts_full:
+                return
             receipt = evidence.test_receipt(data)
-            if receipt and len(tests) < evidence.MAX_TEST_RECEIPTS:
-                tests.append(receipt)
+            if receipt:
+                if provider:
+                    receipt["provider"] = provider
                 try:
                     with jobs.transaction(project):
                         number = jobs.load(project, job_id)["round"] or 1
-                        evidence.put(project, job_id, f"round-{number}-{who}-tests.json",
-                                     json.dumps({"role": who, "round": number, "runs": tests,
-                                                 "max_runs": evidence.MAX_TEST_RECEIPTS}, indent=2))
+                        folder = evidence.folder(project, job_id)
+                        name = f"round-{number}-{who}-tests.json"
+                        path = folder / name
+                        runs = []
+                        if path.exists():
+                            if not _safe_file(folder, path) or path.stat().st_size > evidence.ARTIFACT_BYTES:
+                                raise ValueError("invalid test receipt file")
+                            previous = json.loads(path.read_text(encoding="utf-8"))
+                            if (not isinstance(previous, dict) or previous.get("role") != who
+                                    or previous.get("round") != number or not isinstance(previous.get("runs"), list)):
+                                raise ValueError("invalid test receipt record")
+                            runs = previous["runs"]
+                        if len(runs) < evidence.MAX_TEST_RECEIPTS:
+                            runs.append(receipt)
+                            evidence.put(project, job_id, name, json.dumps({
+                                "role": who, "round": number, "runs": runs,
+                                "max_runs": evidence.MAX_TEST_RECEIPTS}, indent=2))
+                        receipts_full = len(runs) >= evidence.MAX_TEST_RECEIPTS
                 except (OSError, ValueError, TimeoutError) as error:
                     text = f"Test receipt could not be saved: {error}"
         elif kind == "message" and isinstance(data, str):
@@ -175,7 +215,7 @@ def _resolve_images(project, paths):
     return found
 
 
-def browser_mcp(project, job_id=None):
+def browser_mcp(project, job_id=None, evidence_root=None):
     """The reviewer's real browser (multi-agent-bot browser-mcp), when Edge or Chrome is installed."""
     from . import browser
     if not browser.find_browser():
@@ -185,16 +225,18 @@ def browser_mcp(project, job_id=None):
               "env": dict(jobs.OWN_INSTANCE)}
     if job_id:
         server['args'] += ['--job-id', job_id]
+        if evidence_root is not None:
+            server['args'] += ['--evidence-root', str(evidence_root)]
     if len(command) > 1:  # Running from source: the server needs to find this package.
         server["env"]["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
     return {"agent_browser": server}
 
 
 def _call_once(project, job_id, member, who, system, material, schema, *, write, session, images, time_limit,
-               stop, observer):
+               stop, observer, control_project=None):
     """Run the worker or reviewer on its company's CLI and return its structured result."""
     effort = None if member["effort"] == "default" else member["effort"]
-    extra = None if write else browser_mcp(project, job_id)
+    extra = None if write else browser_mcp(project, job_id, evidence_root=control_project)
     try:
         if member["provider"] == "codex":
             prompt = system + "\n\nInput (JSON):\n" + json.dumps(material, ensure_ascii=False)
@@ -202,7 +244,7 @@ def _call_once(project, job_id, member, who, system, material, schema, *, write,
                 result = codex.run_schema(project, member["model"], effort, prompt, schema, stop,
                                           sandbox="workspace-write" if write else "read-only",
                                           time_limit=time_limit, session=session, images=images, full=write,
-                                          mcp=extra)
+                                          mcp=extra, isolated_repo=control_project is not None)
         else:
             request = {"project": project, "model": member["model"], "effort": effort, "time_limit": time_limit,
                        "session": session, "images": images}
@@ -214,9 +256,9 @@ def _call_once(project, job_id, member, who, system, material, schema, *, write,
                 else:
                     result = claude_cli._execute(request, stop, system, material, schema, project_bound=True,
                                                  tools=REVIEW_TOOLS, allowed=REVIEW_TOOLS, permission="dontAsk",
-                                                 mcp=extra)
+                                                 mcp=extra, isolated_repo=control_project is not None)
     except Exception:
-        if stop.is_set() and jobs.cancelled(project, job_id):
+        if stop.is_set() and jobs.cancelled(control_project or project, job_id):
             raise Stopped()
         raise
     finally:
@@ -224,21 +266,39 @@ def _call_once(project, job_id, member, who, system, material, schema, *, write,
     return result
 
 
-def _call(project, job_id, member, who, system, material, schema, *, write, session, images, time_limit):
-    """Steering is a controlled CLI stop followed by the exact session, within the same round."""
+def _call(project, job_id, member, who, system, material, schema, *, write, session, images, time_limit,
+          control_project=None):
+    """Deliver pending instructions between CLI calls. Only immediate corrections stop an active call."""
     import time
+    job_project = control_project or project
+    round_number = material.get("round") or jobs.load(job_project, job_id)["round"] or 1
+    instruction_file = jobs.job_dir(job_project, job_id) / "instructions.json"
     deadline = time.monotonic() + time_limit
     ready = threading.Event()
     if session.get('resume') and session.get('id'):
         ready.set()
-    base_observer = _observer(project, job_id, who)
+    base_observer = _observer(job_project, job_id, who, provider=member["provider"])
     while True:
-        if jobs.cancelled(project, job_id):
+        if jobs.cancelled(job_project, job_id):
             raise Stopped()
-        instructions = jobs.instructions(project, job_id)
+        instructions = jobs.instructions(job_project, job_id)
         batch = [i for i in instructions if i["role"] == who and i["status"] == "queued"]
         ids = {i['id'] for i in batch}
         payload = dict(material)
+        payload["batch_checkpoint"] = {
+            "path": str(instruction_file.resolve()),
+            "match": {"role": who, "round": round_number, "status": "queued", "delivery": "after_call"},
+            "exclude_ids": [item["id"] for item in batch],
+            "guidance": (
+                "At the end of a costly work or verification batch, after its commands and browser tasks have "
+                "finished and evidence is saved, check this file once before starting another costly batch. "
+                "Read only instruction metadata. If a row matches all 'match' fields and its id is absent "
+                "from 'exclude_ids', end this CLI call naturally with the required structured report for "
+                "work completed so far. State what remains unverified. The runner will resume this session "
+                "with the new instructions. If the file is absent, unreadable, or has no match, continue "
+                "normally. Never poll or modify the file. Short tasks need no extra check."
+            ),
+        }
         delivered = [{k: item[k] for k in ("id", "role", "round", "text")} for item in instructions
                      if item["status"] == "delivered"]
         if delivered:
@@ -251,25 +311,31 @@ def _call(project, job_id, member, who, system, material, schema, *, write, sess
         if batch:
             payload['live_instructions'] = [{'id': i['id'], 'instruction': i['text']} for i in batch]
             payload['continuation'] = ('Apply these latest instructions now, continue this same round from current '
-                                       'files. Check partial writes and effects of any interrupted tool before continuing; do not replay a completed action. Report how each instruction was adopted.')
+                                       'files. Check partial writes and effects of any interrupted tool before '
+                                       'continuing; do not replay a completed action. Return one report covering '
+                                       'all work in this round and how each instruction was adopted.')
         stop, done, interrupted = threading.Event(), threading.Event(), threading.Event()
+        acknowledged = False
 
         def observe(kind, data):
+            nonlocal acknowledged
             if kind == 'session' and isinstance(data, dict) and data.get('id'):
                 if session.get('id') and session['id'] != data['id']:
                     raise RuntimeError('client changed session identity during continuation')
                 session['id'] = data['id']
                 ready.set()
-            if kind in ('message', 'tool', 'tool_request', 'activity') and ids:
-                jobs.acknowledge(project, job_id, ids, session.get('id'))
+            if ids and not acknowledged and ready.is_set() and kind in ('message', 'tool', 'tool_request', 'activity'):
+                jobs.acknowledge(job_project, job_id, ids, session.get('id'))
+                acknowledged = True
             base_observer(kind, data)
 
         def watch():
             while not done.wait(.1):
-                if jobs.cancelled(project, job_id):
+                if jobs.cancelled(job_project, job_id):
                     stop.set()
                     return
-                if ready.is_set() and any(i['id'] not in ids for i in jobs.queued(project, job_id, who)):
+                if ready.is_set() and any(i['id'] not in ids and i.get('delivery', 'immediate') == 'immediate'
+                                          for i in jobs.queued(job_project, job_id, who)):
                     interrupted.set()
                     stop.set()
                     return
@@ -282,25 +348,28 @@ def _call(project, job_id, member, who, system, material, schema, *, write, sess
             if remaining <= 0:
                 raise TimeoutError('round time limit reached while applying live instructions')
             result = _call_once(project, job_id, member, who, system, payload, schema, write=write,
-                                session=session, images=images, time_limit=remaining, stop=stop, observer=observe)
+                                session=session, images=images, time_limit=remaining, stop=stop, observer=observe,
+                                control_project=control_project)
         except Exception as exc:
             error = exc
         finally:
             done.set()
             watcher.join()
-        with jobs.transaction(project):
-            if jobs.cancelled(project, job_id):
+        with jobs.transaction(job_project):
+            if jobs.cancelled(job_project, job_id):
                 raise Stopped()
-            pending = jobs.queued(project, job_id, who)
+            pending = jobs.queued(job_project, job_id, who)
+            if result is not None and ids and not acknowledged and not interrupted.is_set():
+                raise RuntimeError('instructions remain queued: client did not confirm session and runtime activity')
             if (interrupted.is_set() or (result is not None and pending)) and ready.is_set():
                 session['resume'] = True
-                jobs.event(project, job_id, who, 'continuing same session with live instructions', 'status')
+                jobs.event(job_project, job_id, who, 'continuing same session with live instructions', 'status')
                 continue
             if error:
                 raise error
             if pending:
                 raise RuntimeError('instructions remain queued: client did not confirm a resumable session')
-            (jobs.job_dir(project, job_id) / 'role-closed').write_text(who, encoding='utf-8')
+            (jobs.job_dir(job_project, job_id) / 'role-closed').write_text(who, encoding='utf-8')
             return result
 
 
@@ -309,15 +378,94 @@ def _session(state, role, provider):
     saved = state["sessions"].get(role)
     if saved and saved.get("provider") == provider and saved.get("id"):
         return {"id": saved["id"], "resume": True}, saved
-    if provider == "claude":
-        return {"id": str(uuid.uuid4()), "resume": False}, None
-    return {"resume": False}, None
+    return _fresh_session(provider), None
+
+
+def _fresh_session(provider):
+    return {"id": str(uuid.uuid4()), "resume": False} if provider == "claude" else {"resume": False}
 
 
 def _remember_session(state, role, provider, session, result):
     session_id = session.get("id") if provider == "claude" else result.get("thread_id") or session.get("id")
     if session_id:
         state["sessions"][role] = {"provider": provider, "id": session_id}
+
+
+def _run_member(project, state, role, material, images, base=None):
+    """A provider switch gets fresh context and the remainder of the original role deadline."""
+    member = state.get("active_members", {}).get(role, state["team"][role])
+    session, saved = _session(state, role, member["provider"])
+    job_id = state["id"]
+    write = role == "worker"
+    if saved and not write:
+        records = state.setdefault("role_sessions", {}).setdefault(role, [])
+        bound = [r for r in records if r["id"] == saved["id"] and r["provider"] == saved["provider"]]
+        if not bound:
+            records.append({**saved, "model": member["model"], "round": max(1, state["round"] - 1),
+                            "cwd": str(project)})
+        if not any(Path(r["cwd"]) == review_workspace.checkout_path(project, job_id) for r in bound):
+            session, saved = _fresh_session(member["provider"]), None
+    deadline = time.monotonic() + _limit(state)
+    if not saved:
+        text, recent = _history(project, state, WORKER_HISTORY if write else REVIEWER_HISTORY)
+        if text:
+            material["conversation_history"] = text
+        images = (images + recent)[:history.MAX_IMAGES + 4]
+    fallback = state["task"].get("quota_fallback", True)
+    while True:
+        if jobs.cancelled(project, job_id):
+            raise Stopped()
+        result = {}
+        with (nullcontext(Path(project)) if write else review_workspace.checkout(base)) as cwd:
+            try:
+                remaining = int(deadline - time.monotonic())
+                if remaining <= 0:
+                    raise TimeoutError("role time limit reached")
+                result = _call(str(cwd), job_id, member, role, WORKER_SYSTEM if write else REVIEWER_SYSTEM,
+                               material, WORK_SCHEMA if write else REVIEW_SCHEMA, write=write, session=session,
+                               images=images, time_limit=remaining, **({} if write else {"control_project": project}))
+                return result, member
+            except QuotaExhausted as exc:
+                if jobs.cancelled(project, job_id):
+                    raise Stopped() from exc
+                alternate = config.quota_alternate(state["team"], role, fallback, current=member)
+                if not alternate or exc.provider != member["provider"]:
+                    raise
+                handoff = {"from": dict(member), "to": dict(alternate), "role": role, "time": store.now(),
+                           "reason": str(exc), "window": exc.window, "resets_at": exc.resets_at}
+            finally:
+                _remember_session(state, role, member["provider"], session, result)
+                identity = result.get("thread_id") or session.get("id")
+                if identity:
+                    record = {"id": identity, "provider": member["provider"], "model": member["model"],
+                              "round": state["round"], "cwd": str(cwd)}
+                    sessions = state.setdefault("role_sessions", {}).setdefault(role, [])
+                    if record not in sessions:
+                        sessions.append(record)
+        rnd = state["rounds"][-1]
+        rnd.setdefault("quota_handoffs", []).append(handoff)
+        folder = jobs.job_dir(project, job_id)
+        material["quota_handoff"] = {**handoff, "evidence_directory": str(folder / "evidence"),
+                                     "continuation": "Inspect retained changes, receipts and partial actions. "
+                                     "Continue the same role, scope and criteria. Never repeat an external action "
+                                     "with an unknown outcome. Report any unresolved effects."}
+        if write:
+            before = project_changes.load(folder / f"preimage-{state['round']}.gz")
+            tracked, other = project_changes.compare(project, before)
+            files, diff = _diff(project, tracked, other)
+            material["quota_handoff"].update(changed_files=files[:500], diff=diff)
+        if saved and "conversation_history" not in material:
+            text, recent = _history(project, state, WORKER_HISTORY if write else REVIEWER_HISTORY)
+            if text:
+                material["conversation_history"] = text
+            images = (images + recent)[:history.MAX_IMAGES + 4]
+        state.setdefault("active_members", {})[role] = alternate
+        jobs.save(project, state)
+        jobs.event(project, job_id, role, f"{member['provider']} quota exhausted; switching to "
+                   f"{alternate['provider']} {alternate['model']} in this round", "provider_switch")
+        member = alternate
+        session = _fresh_session(member["provider"])
+        fallback = False
 
 
 def _diff(project, tracked, other, limit=40_000):
@@ -341,14 +489,12 @@ def _diff(project, tracked, other, limit=40_000):
 
 def _git_diff(project, limit=40_000):
     try:
-        top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=project, capture_output=True, text=True,
-                             timeout=20, creationflags=codex.NO_WINDOW)
-        if top.returncode:
+        changes = review_workspace._git(project, "diff", "--no-ext-diff", "--no-textconv", "HEAD", "--", ".", check=False)
+        if changes is None:
             return None
-        diff = subprocess.run(["git", "diff", "HEAD", "--", "."], cwd=project, capture_output=True, timeout=60,
-                              creationflags=codex.NO_WINDOW).stdout.decode("utf-8", "replace")
-        new = subprocess.run(["git", "ls-files", "--others", "--exclude-standard"], cwd=project, capture_output=True,
-                             text=True, timeout=60, creationflags=codex.NO_WINDOW).stdout.split()
+        diff = changes.decode("utf-8", "replace")
+        raw = review_workspace._git(project, "ls-files", "-z", "--others", "--exclude-standard")
+        new = os.fsdecode(raw).rstrip("\0").split("\0") if raw else []
     except (OSError, subprocess.TimeoutExpired):
         return None
     text = diff + ("\nUntracked files:\n" + "\n".join(new[:200]) if new else "")
@@ -379,7 +525,7 @@ def _limit(state):
 
 
 def run_worker(project, state, pending):
-    member = state["team"]["worker"]
+    member = state.get("active_members", {}).get("worker", state["team"]["worker"])
     revise = pending["action"] == "revise"
     state["round"] += 1
     rnd = {"round": state["round"], "instructions": pending.get("instructions") or "", "worker": None,
@@ -389,7 +535,6 @@ def run_worker(project, state, pending):
     jobs.save(project, state)
     image = project_changes.preimage(project)
     project_changes.save(jobs.job_dir(project, state["id"]) / f"preimage-{state['round']}.gz", image)
-    session, saved = _session(state, "worker", member["provider"])
     material = {"task": state["task"]["instructions"], "acceptance_criteria": state["task"].get("criteria") or [],
                 "focus_paths": state["task"].get("paths") or [], "round": state["round"]}
     if state["task"].get("rubric"):
@@ -401,23 +546,13 @@ def run_worker(project, state, pending):
         if previous and previous.get("review"):
             material["review_findings"] = previous["review"].get("findings", [])
         images = _resolve_images(project, pending.get("images"))
-    if not saved:
-        # A fresh session gets the lead's conversation verbatim; a resumed one already has its own context.
-        text, recent_images = _history(project, state, WORKER_HISTORY)
-        if text:
-            material["conversation_history"] = text
-        images = (images + recent_images)[:history.MAX_IMAGES + 4]
-    jobs.event(project, state["id"], "worker", f"{member['provider']} {member['model']} started round {state['round']}"
-               + (" (resumed its own session)" if saved else ""), "status")
-    try:
-        result = _call(project, state["id"], member, "worker", WORKER_SYSTEM, material, WORK_SCHEMA, write=True,
-                       session=session, images=images, time_limit=_limit(state))
-    finally:
-        _remember_session(state, 'worker', member['provider'], session, {})
-    _remember_session(state, "worker", member["provider"], session, result)
+    jobs.event(project, state["id"], "worker", f"{member['provider']} {member['model']} started round "
+               f"{state['round']}", "status")
+    result, member = _run_member(project, state, "worker", material, images)
     tracked, other = project_changes.compare(project, image)
     files, _ = _diff(project, tracked, other)
     rnd["worker"] = {k: result.get(k) for k in ("summary", "verification", "open_issues", "rebuttals")}
+    rnd["worker"]["verification_runs"] = result.get("verification_runs") or []
     rnd["worker"].update(model=result.get("actual_model") or member["model"], provider=member["provider"])
     rnd["changes"] = files
     jobs.save(project, state)
@@ -425,7 +560,7 @@ def run_worker(project, state, pending):
 
 
 def run_review(project, state, review_only=False):
-    member = state["team"]["reviewer"]
+    member = state.get("active_members", {}).get("reviewer", state["team"]["reviewer"])
     with jobs.transaction(project):
         state["status"] = "reviewing"
         (jobs.job_dir(project, state['id']) / 'role-closed').unlink(missing_ok=True)
@@ -439,11 +574,6 @@ def run_review(project, state, review_only=False):
         if not state["rounds"]:
             state["rounds"].append({"round": 1, "instructions": "", "worker": None, "changes": [], "review": None,
                                     "started": store.now()})
-        git = _git_diff(project)
-        material["what_to_review"] = ("The lead (or the user) made these changes; review them." if git
-                                      else "Review the focus paths and the task result as they are now.")
-        if git:
-            material["uncommitted_changes"] = git
     else:
         rnd = state["rounds"][-1]
         image = project_changes.load(jobs.job_dir(project, state["id"]) / f"preimage-{state['round']}.gz")
@@ -453,29 +583,25 @@ def run_review(project, state, review_only=False):
         if len(state["rounds"]) > 1 and state["rounds"][-2].get("review"):
             material["previous_findings"] = state["rounds"][-2]["review"].get("findings", [])
             material["previous_rubric"] = state["rounds"][-2]["review"].get("rubric", [])
-    session, saved = _session(state, "reviewer", member["provider"])
     images = _resolve_images(project, state["task"].get("images"))
-    if not saved:
-        text, recent_images = _history(project, state, REVIEWER_HISTORY)
-        if text:
-            material["conversation_history"] = text
-        images = (images + recent_images)[:history.MAX_IMAGES + 4]
     jobs.event(project, state["id"], "reviewer", f"{member['provider']} {member['model']} started reviewing", "status")
-    before = project_changes.preimage(project)
-    try:
-        result = _call(project, state["id"], member, "reviewer", REVIEWER_SYSTEM, material, REVIEW_SCHEMA,
-                       write=False, session=session, images=images, time_limit=_limit(state))
-    finally:
-        reverted = _restore(project, before)
-    if reverted["restored"] or reverted["failed"] or reverted["not_restorable"]:
-        jobs.event(project, state["id"], "reviewer", "reverted files the reviewer changed: "
-                   + ", ".join(reverted["restored"] + reverted["not_restorable"]
-                               + [f["path"] for f in reverted["failed"]]), "status")
-    _remember_session(state, "reviewer", member["provider"], session, result)
+    folder = jobs.job_dir(project, state["id"])
+    with review_workspace.frozen(project, folder, state["task"].get("review_inputs", [])) as (base, snapshot):
+        if review_only:
+            diff = _git_diff(str(base)) if snapshot.get("git_head") else None
+            material["what_to_review"] = "Review the focus paths and task result in this frozen candidate."
+            if diff:
+                material["uncommitted_changes"] = diff
+        material["review_snapshot"] = snapshot
+        material["review_workspace"] = ("Run project commands and inspect source relative to your isolated cwd. "
+                                        "Treat original project paths mentioned in the task as relative to this copy. "
+                                        "Use referenced external evidence read-only; do not operate on the live project.")
+        state["rounds"][-1]["review_snapshot"] = snapshot
+        jobs.save(project, state)
+        result, member = _run_member(project, state, "reviewer", material, images, base)
     state["rounds"][-1]["review"] = {k: result.get(k) for k in ("verdict", "summary", "findings", "rubric",
                                                                 "out_of_scope")}
-    if reverted["restored"] or reverted["failed"] or reverted["not_restorable"]:
-        state["rounds"][-1]["review"]["reviewer_changes_reverted"] = reverted
+    state["rounds"][-1]["review"]["snapshot"] = snapshot
     state["rounds"][-1]["review"].update(model=result.get("actual_model") or member["model"],
                                          provider=member["provider"])
     jobs.save(project, state)

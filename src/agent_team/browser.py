@@ -486,8 +486,9 @@ TOOLS = [
 
 
 class _Session:
-    def __init__(self, root, job_id=None):
+    def __init__(self, root, job_id=None, *, evidence_root=None):
         self.root, self.browser, self.job_id = root, None, job_id
+        self.evidence_root = evidence_root or root
 
     def get(self):
         if self.browser is None:
@@ -516,9 +517,9 @@ class _Session:
                 from . import evidence, jobs
                 import uuid
                 try:
-                    jobs.load(self.root, self.job_id)
-                    with jobs.transaction(self.root):
-                        artifact = evidence.put(self.root, self.job_id, f'shot-{uuid.uuid4().hex}.jpg',
+                    jobs.load(self.evidence_root, self.job_id)
+                    with jobs.transaction(self.evidence_root):
+                        artifact = evidence.put(self.evidence_root, self.job_id, f'shot-{uuid.uuid4().hex}.jpg',
                                                 base64.b64decode(data))
                 except (OSError, ValueError, TimeoutError) as error:
                     return {'image': data, 'persisted': False, 'temporary_path': path,
@@ -539,9 +540,9 @@ def _reply(mid, result=None, error=None):
     return {"jsonrpc": "2.0", "id": mid, **({"error": error} if error else {"result": result})}
 
 
-def serve(root, stdin=None, stdout=None, job_id=None):
+def serve(root, stdin=None, stdout=None, job_id=None, *, evidence_root=None):
     stdin, stdout = stdin or sys.stdin.buffer, stdout or sys.stdout.buffer
-    session = _Session(root, job_id)
+    session = _Session(root, job_id, evidence_root=evidence_root)
     names = {t[0] for t in TOOLS}
 
     def send(message):

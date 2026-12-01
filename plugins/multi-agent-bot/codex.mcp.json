@@ -5,7 +5,7 @@
       "args": [
         "/d",
         "/c",
-        "%USERPROFILE%\\.codex\\plugins\\cache\\multi-agent-bot\\multi-agent-bot\\0.3.0\\bin\\multi-agent-bot.exe",
+        "%USERPROFILE%\\.codex\\plugins\\cache\\multi-agent-bot\\multi-agent-bot\\0.4.0\\bin\\multi-agent-bot.exe",
         "mcp",
         "--wait-max",
         "1500"

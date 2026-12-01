@@ -135,7 +135,8 @@ def team(world, monkeypatch):
     (project / "report.md").write_text("旧结论\n", encoding="utf-8")
     calls = []
 
-    def fake_call(project_, job_id, member, who, system, material, schema, *, write, session, images, time_limit):
+    def fake_call(project_, job_id, member, who, system, material, schema, *, write, session, images, time_limit,
+                  control_project=None):
         calls.append({"who": who, "material": material, "session": session, "write": write})
         if who == "worker":
             rnd = material["round"]
@@ -318,7 +319,7 @@ def test_claude_worker_runs_as_the_user_has_it_in_auto_mode(world, monkeypatch):
     assert "--safe-mode" in args and "Bash" in args[args.index("--tools") + 1].split(",")
 
 
-def test_reviewer_file_changes_are_reverted(team, monkeypatch):
+def test_reviewer_file_changes_stay_in_disposable_checkout(team, monkeypatch):
     project, calls = team
     previous = runner._call
 
@@ -333,8 +334,7 @@ def test_reviewer_file_changes_are_reverted(team, monkeypatch):
     done = payload(call("team_wait", project=str(project), job_id=job, seconds=1))
     assert (project / "report.md").read_text(encoding="utf-8") == "新结论 第1轮\n"
     assert not (project / "scratch.txt").exists()
-    reverted = done["result"]["review"]["reviewer_changes_reverted"]
-    assert sorted(reverted["restored"]) == ["report.md", "scratch.txt"]
+    assert done["result"]["review"]["snapshot"]["files"] >= 2
 
 
 def test_team_tools_are_hidden_inside_a_job(world, tmp_path):

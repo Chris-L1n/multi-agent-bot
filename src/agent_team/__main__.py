@@ -30,7 +30,8 @@ def main(argv=None):
         import os
         from . import browser
         browser.serve(argv[argv.index("--root") + 1] if "--root" in argv else os.getcwd(),
-                      job_id=argv[argv.index('--job-id') + 1] if '--job-id' in argv else None)
+                      job_id=argv[argv.index('--job-id') + 1] if '--job-id' in argv else None,
+                      evidence_root=argv[argv.index('--evidence-root') + 1] if '--evidence-root' in argv else None)
         return 0
     print(__doc__, file=sys.stderr)
     return 2

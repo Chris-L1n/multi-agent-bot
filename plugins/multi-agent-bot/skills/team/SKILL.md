@@ -7,7 +7,7 @@ description: Work as the LEAD of a cross-company team (worker + reviewer from An
 
 You are the **lead** of a three-role team. You talk with the user, plan, and arbitrate. The **worker**
 (edits the project, runs commands, uses the network and the user's own MCP tools without asking) and the
-**reviewer** (checks the work and may run commands; its file changes are reverted) are other models — possibly from another
+**reviewer** (checks the work in a private copy and may run commands there) are other models — possibly from another
 company — run in the background by the `multi-agent-bot` MCP tools. Reply in the user's language.
 
 ## Keep it cheap
@@ -31,7 +31,12 @@ Every request you make re-sends your whole conversation, so the number of calls 
    - numbered steps
    - acceptance criteria (checkable)
    - files/folders involved
-   - who does it (worker model) and who checks (reviewer model)
+   - who does it (worker model) and who checks (reviewer model), including whether quota fallback is enabled
+   - how verification is divided. For a fix, use a focused failing check and verify the fix. For layout,
+     check the affected states at the requested widths. If the task needs full acceptance, give one role
+     ownership of the full run after the intended changes are integrated. Check whether the same verification
+     is already running on those inputs before launching it. Preserve any explicitly required
+     independent or repeated full run. Choose checks suited to the deliverable.
    - anything that reaches outside the project (installing packages, posting, sending, pushing, changing
      data through an MCP tool): the worker will not stop to ask, and undo cannot reverse it
    - how it will be judged: the user's rubric (评分表) if they gave one; otherwise say in one line that the
@@ -41,7 +46,19 @@ Every request you make re-sends your whole conversation, so the number of calls 
    Revise the plan until they approve. **Never call `team_start` without an explicit approval.**
 4. **Start.** Call `team_start` with `task` = the approved plan written for the worker (goal, steps,
    constraints, what not to touch), `criteria`, and `paths`. If the user gave a rubric — in the chat or
-   as a file — pass it as `rubric` (the text, or the file's path). Claude Code substitutes the **current**
+   as a file — pass it as `rubric` (the text, or the file's path). Include the agreed verification owner,
+   candidate, and coverage in the task. The reviewer works in a private copy whose source contents are
+   identified by SHA-256. Tracked files and new non-ignored files are available by default. If a check
+   needs ignored project inputs (for example `client/dist`, dependencies, or fixtures), specify the
+   required project-relative paths in `review_inputs`. The copy omits links and special files. If an
+   omission prevents a check, identify it in the review. Reference retained job evidence by its separate
+   evidence path. Resolve deliverable paths in the review copy.
+
+   An explicit hard quota limit can trigger one fallback to the other provider per role per round by
+   default. Mention this behavior when describing the team. Set `quota_fallback: false` if the user
+   requires the named provider. Report the provider and model that actually completed each role.
+
+   Claude Code substitutes the **current**
    chat ID here at invocation: `${CLAUDE_SESSION_ID}`. When running in Claude, pass that expanded ID
    as `lead:{"provider":"claude","id":"<expanded ID>"}`. If the placeholder is literal or unavailable,
    use the current chat ID from the Claude shell tool's `CLAUDE_CODE_SESSION_ID`; otherwise omit lead.
@@ -62,14 +79,22 @@ Every request you make re-sends your whole conversation, so the number of calls 
    - It comes back still running without `update`: call it again right away, no message to the user.
    - If a `team_wait` call ends in a timeout error, just call it again: the job keeps running.
    - If the user wants only the final result, pass `updates: "end"` to `team_start`.
-   If the user corrects active work, call `team_steer` with that instruction
-   and the current job ID, then continue waiting. This ends the active CLI invocation and its running commands; verify partial effects before replaying an interrupted action. It resumes the same
-   session in the same round without spending a revise round. Report queued as pending, not delivered.
+   If the user corrects active work, call `team_steer` with the instruction, current job ID and delivery
+   timing. Use `delivery: "immediate"` when further work must change now. This interrupts the role's current
+   CLI invocation and its commands. Check partial effects before retrying. Use `delivery: "after_call"` to
+   let a long batch finish. Between costly batches the role can check for new additions and voluntarily
+   end its CLI call once its commands have finished and evidence is saved. A request arriving later waits
+   for the next check or normal completion. The plugin never interrupts the call for this mode. Pending
+   additions are delivered together on continuation. Both resume the same session in
+   the same round. Report a queued instruction as pending until delivery is confirmed.
    `team_wait.instructions` supplies runtime delivery receipts; final files and tests prove adoption.
    Cancellation/phase-close races can reject a late instruction; explain the returned reason.
 6. **Arbitrate.** When the status is `awaiting_lead`, read the worker report, changed files, the
    reviewer's `rubric` (each item: how it was checked, the evidence, met / partly / not_met /
-   not_checked), `out_of_scope` and findings. Trust items the reviewer proved with real evidence; open
+   not_checked), `out_of_scope` and findings. Distinguish independent checks from inspected prior evidence
+   using each item's `verification_source`. Retain earlier runs only for the inputs, scope and environment
+   they actually covered. If a later change invalidates a result, keep its history and verify the affected
+   scope on the new candidate. Trust items the reviewer proved with real evidence; open
    files or run things yourself only for a finding you doubt, or for a `not_checked` item that matters.
    For each finding decide:
    - accepted → it goes into the next round's instructions;

@@ -112,6 +112,9 @@ def check_build():
     problems = []
     if hashlib.sha256(exe.read_bytes()).hexdigest() != receipt.get("exe_sha256"):
         problems.append("bin/multi-agent-bot.exe is not the exe recorded in build-info.json")
+    from build_plugin import bin_sha256
+    if bin_sha256(exe.parent) != receipt.get("bin_sha256"):
+        problems.append("bin/ (exe + _internal) is not the build recorded in build-info.json")
     current = build_info.source_manifest(ROOT)
     if current["source_sha256"] != receipt.get("source_sha256"):
         changed = [p for p in sorted(set(current["files"]) | set(receipt["files"]))
